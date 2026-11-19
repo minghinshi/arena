@@ -436,29 +436,43 @@ class ShortformerTransformer(HookedRootModule):
 
     def to_str_tokens(
         self,
-        input: str | Int[Tensor, "batch pos"],
+        input: str | list | Int[Tensor, " pos"] | Int[Tensor, "1 pos"],
         prepend_bos: bool | None = None,
-    ):
-        """Map text or tokens to a list of strings (one per token).
+    ) -> list[str] | list[list[str]]:
+        """Map text, a list of text or tokens to a list of tokens as strings.
 
-        For batched input, returns a list of such lists.
+        Follows HookedTransformer's semantics: a string or a 1D / [1, pos] token
+        tensor returns a flat list of strings (any trivial batch dimension is
+        squeezed away); a list input maps over its elements and returns a list of
+        such lists. Tensors with a batch dimension > 1 raise an AssertionError,
+        exactly as in HookedTransformer.
         """
-        tokens = self.to_tokens(input, prepend_bos=prepend_bos)
         assert self.tokenizer is not None
+        if isinstance(input, list):
+            return [self.to_str_tokens(item, prepend_bos=prepend_bos) for item in input]
+
+        if isinstance(input, str):
+            tokens = self.to_tokens(input, prepend_bos=prepend_bos)[0]
+        elif isinstance(input, t.Tensor):
+            tokens = input.squeeze()  # Get rid of a trivial batch dimension
+            if tokens.dim() == 0:
+                # Don't pass dimensionless tensor
+                tokens = tokens.unsqueeze(0)
+            assert (
+                tokens.dim() == 1
+            ), f"Invalid tokens input to to_str_tokens, has shape: {tokens.shape}"
+        else:
+            raise TypeError(f"Invalid input type to to_str_tokens: {type(input)}")
+
         # Decode each token id individually, like HookedTransformer does (rather than
         # convert_ids_to_tokens), so byte-level BPE artifacts are rendered as the actual
         # characters they encode: 'Ġ' -> space, 'Ċ' -> newline, etc. The per-token wrapping
         # is required with transformers v5, where batch_decode treats a flat list as a
         # single sequence rather than individual token ids.
-        str_tokens = [
-            self.tokenizer.batch_decode(
-                [[int(token_id)] for token_id in row], clean_up_tokenization_spaces=False
-            )
-            for row in tokens.tolist()
-        ]
-        if isinstance(input, str) or (isinstance(input, t.Tensor) and input.ndim == 1):
-            return str_tokens[0]
-        return str_tokens
+        return self.tokenizer.batch_decode(
+            [[int(token_id)] for token_id in tokens.tolist()],
+            clean_up_tokenization_spaces=False,
+        )
 
     def to_string(self, tokens: list | Int[Tensor, " pos"]) -> str:
         """Map token ids (list or tensor) back to a string."""
