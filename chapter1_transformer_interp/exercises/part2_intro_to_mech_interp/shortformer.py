@@ -59,6 +59,7 @@ from jaxtyping import Float, Int
 from torch import Tensor, nn
 from transformer_lens import ActivationCache, HookedRootModule
 from transformer_lens.hook_points import HookPoint
+from transformers import AutoTokenizer
 
 
 @dataclass
@@ -72,7 +73,7 @@ class ShortformerConfig:
     n_ctx: int
     d_vocab: int
 
-    tokenizer_name: str | None = None
+    tokenizer_name: str = "EleutherAI/gpt-neox-20b"
     attention_dir: Literal["causal", "bidirectional"] = "causal"
     attn_only: bool = True
     use_attn_result: bool = True
@@ -303,12 +304,7 @@ class ShortformerTransformer(HookedRootModule):
             [TransformerBlock(cfg, layer_id=i) for i in range(cfg.n_layers)]
         )
         self.unembed = Unembed(cfg)
-
-        self.tokenizer = None
-        if cfg.tokenizer_name is not None:
-            from transformers import AutoTokenizer
-
-            self.tokenizer = AutoTokenizer.from_pretrained(cfg.tokenizer_name)
+        self.tokenizer = AutoTokenizer.from_pretrained(cfg.tokenizer_name)
 
         self.to(cfg.device)
         self.setup()
@@ -327,7 +323,6 @@ class ShortformerTransformer(HookedRootModule):
         return_type="logits" | "loss" | "both" | None.
         """
         if isinstance(input, str):
-            assert self.tokenizer is not None, "Must provide a tokenizer to pass strings."
             tokens = self.to_tokens(input, prepend_bos=prepend_bos)
         else:
             tokens = input
@@ -419,7 +414,6 @@ class ShortformerTransformer(HookedRootModule):
         """
         if isinstance(input, t.Tensor):
             return input if input.ndim == 2 else input[None]
-        assert self.tokenizer is not None, "Need a tokenizer (set cfg.tokenizer_name)."
         if isinstance(input, str):
             input = [input]
         prepend = self.cfg.default_prepend_bos if prepend_bos is None else prepend_bos
@@ -447,7 +441,6 @@ class ShortformerTransformer(HookedRootModule):
         such lists. Tensors with a batch dimension > 1 raise an AssertionError,
         exactly as in HookedTransformer.
         """
-        assert self.tokenizer is not None
         if isinstance(input, list):
             return [self.to_str_tokens(item, prepend_bos=prepend_bos) for item in input]
 
@@ -458,9 +451,9 @@ class ShortformerTransformer(HookedRootModule):
             if tokens.dim() == 0:
                 # Don't pass dimensionless tensor
                 tokens = tokens.unsqueeze(0)
-            assert (
-                tokens.dim() == 1
-            ), f"Invalid tokens input to to_str_tokens, has shape: {tokens.shape}"
+            assert tokens.dim() == 1, (
+                f"Invalid tokens input to to_str_tokens, has shape: {tokens.shape}"
+            )
         else:
             raise TypeError(f"Invalid input type to to_str_tokens: {type(input)}")
 
@@ -476,7 +469,6 @@ class ShortformerTransformer(HookedRootModule):
 
     def to_string(self, tokens: list | Int[Tensor, " pos"]) -> str:
         """Map token ids (list or tensor) back to a string."""
-        assert self.tokenizer is not None
         if isinstance(tokens, t.Tensor):
             tokens = tokens.tolist()
         return self.tokenizer.decode(tokens)
