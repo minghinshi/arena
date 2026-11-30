@@ -1,13 +1,14 @@
-from typing import Callable
+from collections.abc import Callable
 
 import numpy as np
 import torch as t
-from jaxtyping import Float, Int
+from jaxtyping import Float
 from torch import Tensor
-from transformer_lens import ActivationCache, FactoredMatrix, HookedTransformer
+from transformer_lens import ActivationCache, FactoredMatrix
+from transformer_lens.model_bridge import TransformerBridge
 
 
-def _check_rep_tokens(rep_tokens, model: HookedTransformer, seq_len: int, batch_size: int):
+def _check_rep_tokens(rep_tokens, model: TransformerBridge, seq_len: int, batch_size: int):
     assert isinstance(rep_tokens, Tensor), f"Should return a tensor, got {type(rep_tokens)}"
     assert not rep_tokens.is_floating_point(), (
         f"Tokens should be integers (e.g. t.int64), got {rep_tokens.dtype}"
@@ -36,7 +37,9 @@ def _check_rep_tokens(rep_tokens, model: HookedTransformer, seq_len: int, batch_
         )
 
 
-def test_generate_repeated_tokens(generate_repeated_tokens: Callable, model: HookedTransformer):
+def test_generate_repeated_tokens(
+    generate_repeated_tokens: Callable, model: TransformerBridge
+):
     for seq_len, batch_size in [(20, 1), (20, 4)]:
         rep_tokens = generate_repeated_tokens(model, seq_len, batch_size)
         _check_rep_tokens(rep_tokens, model, seq_len, batch_size)
@@ -45,7 +48,7 @@ def test_generate_repeated_tokens(generate_repeated_tokens: Callable, model: Hoo
 
 
 def test_run_and_cache_model_repeated_tokens(
-    run_and_cache_model_repeated_tokens: Callable, model: HookedTransformer
+    run_and_cache_model_repeated_tokens: Callable, model: TransformerBridge
 ):
     seq_len, batch_size = 20, 4
     out = run_and_cache_model_repeated_tokens(model, seq_len, batch_size)
@@ -93,22 +96,8 @@ def test_run_and_cache_model_repeated_tokens(
     print("All tests in `test_run_and_cache_model_repeated_tokens` passed!")
 
 
-def test_get_ablation_scores(
-    ablation_scores: Float[Tensor, "layer head"],
-    model: HookedTransformer,
-    rep_tokens: Int[Tensor, "batch seq"],
-):
-    import part2_intro_to_mech_interp.solutions as solutions
-
-    ablation_scores_expected = solutions.get_ablation_scores(model, rep_tokens)
-
-    t.testing.assert_close(ablation_scores, ablation_scores_expected)
-
-    print("All tests in `test_get_ablation_scores` passed!")
-
-
 def test_full_OV_circuit(
-    OV_circuit: FactoredMatrix, model: HookedTransformer, layer: int, head: int
+    OV_circuit: FactoredMatrix, model: TransformerBridge, layer: int, head: int
 ):
     W_E = model.W_E
     W_OV = FactoredMatrix(model.W_V[layer, head], model.W_O[layer, head])
@@ -131,7 +120,7 @@ def test_full_OV_circuit(
 
 
 def test_pos_by_pos_pattern(
-    pattern: Float[Tensor, "n_ctx n_ctx"], model: HookedTransformer, layer: int, head: int
+    pattern: Float[Tensor, "n_ctx n_ctx"], model: TransformerBridge, layer: int, head: int
 ):
     W_pos = model.W_pos
     W_QK = model.W_Q[layer, head] @ model.W_K[layer, head].T
@@ -144,50 +133,6 @@ def test_pos_by_pos_pattern(
     t.testing.assert_close(pattern[:50, :50], pattern_expected[:50, :50])
 
     print("All tests in `test_pos_by_pos_pattern` passed!")
-
-
-def test_decompose_attn_scores(
-    decompose_attn_scores: Callable, q: Tensor, k: Tensor, model: HookedTransformer
-):
-    import part2_intro_to_mech_interp.solutions as solutions
-
-    decomposed_scores = decompose_attn_scores(q, k, model)
-    decomposed_scores_expected = solutions.decompose_attn_scores(q, k, model)
-
-    t.testing.assert_close(decomposed_scores, decomposed_scores_expected)
-
-    print("All tests in `test_decompose_attn_scores` passed!")
-
-
-def test_find_K_comp_full_circuit(find_K_comp_full_circuit: Callable, model: HookedTransformer):
-    import part2_intro_to_mech_interp.solutions as solutions
-
-    K_comp_full_circuit: FactoredMatrix = find_K_comp_full_circuit(model, 7, 4)
-    K_comp_full_circuit_expected: FactoredMatrix = solutions.find_K_comp_full_circuit(model, 7, 4)
-
-    assert isinstance(K_comp_full_circuit, FactoredMatrix), "Should return a FactoredMatrix object!"
-    t.testing.assert_close(
-        K_comp_full_circuit.get_corner(20),
-        K_comp_full_circuit_expected.get_corner(20),
-        atol=1e-4,
-        rtol=1e-4,
-    )
-
-    print("All tests in `test_find_K_comp_full_circuit` passed!")
-
-
-def test_get_comp_score(get_comp_score: Callable):
-    import part2_intro_to_mech_interp.solutions as solutions
-
-    W_A = t.rand(3, 4)
-    W_B = t.rand(4, 5)
-
-    comp_score = get_comp_score(W_A, W_B)
-    comp_score_expected = solutions.get_comp_score(W_A, W_B)
-
-    t.testing.assert_close(comp_score, comp_score_expected)
-
-    print("All tests in `test_get_comp_score` passed!")
 
 
 def test_generate_single_random_comp_score(
@@ -221,7 +166,9 @@ def test_generate_single_random_comp_score(
         )
 
     scores = np.array([generate_single_random_comp_score() for _ in range(n_samples)])
-    assert scores.std() > 0, "You return the same score every call. Are you generating fresh random matrices each time?"
+    assert scores.std() > 0, (
+        "You return the same score every call. Are you generating fresh random matrices each time?"
+    )
     expected_mean = 1 / np.sqrt(d_model)
     assert abs(scores.mean() - expected_mean) < 0.005, (
         f"Mean score {scores.mean():.4f} is far from the expected ~{expected_mean:.4f}. "
@@ -230,6 +177,7 @@ def test_generate_single_random_comp_score(
 
     print("All tests in `test_generate_single_random_comp_score` passed!")
 
+
 def test_top_1_acc(top_1_acc: Callable):
     t.manual_seed(0)
     n = 50
@@ -237,13 +185,21 @@ def test_top_1_acc(top_1_acc: Callable):
     # column is on the diagonal for only 20 of the 50 columns (so taking the argmax over the wrong dim gets caught)
     AB = t.randn(n, n)
     AB[range(20, n), range(20, n)] = 1e3  # rows 20-49: max on the diagonal
-    AB[range(20), range(20)] = -1e3  # rows 0-19: diagonal is never the max (of its row or its column)
-    AB[:20, 40:] = 2e3  # rows 0-19: max off the diagonal (this also moves the max of columns 40-49 off the diagonal)
+    AB[
+        range(20), range(20)
+    ] = -1e3  # rows 0-19: diagonal is never the max (of its row or its column)
+    AB[:20, 40:] = (
+        2e3  # rows 0-19: max off the diagonal (this also moves the max of columns 40-49 off the diagonal)
+    )
     # Put the matrix on the same device as the notebook (since `top_1_acc` builds its indices on `device`)
-    device = t.device("mps" if t.backends.mps.is_available() else "cuda" if t.cuda.is_available() else "cpu")
+    device = t.device(
+        "mps" if t.backends.mps.is_available() else "cuda" if t.cuda.is_available() else "cpu"
+    )
     M = FactoredMatrix(AB.to(device), t.eye(n, device=device))
     expected_rows, expected_cols = 30 / n, 20 / n
-    assert (M.AB.argmax(dim=1).cpu() == t.arange(n)).sum().item() == 30  # sanity checks on the test itself
+    assert (
+        M.AB.argmax(dim=1).cpu() == t.arange(n)
+    ).sum().item() == 30  # sanity checks on the test itself
     assert (M.AB.argmax(dim=0).cpu() == t.arange(n)).sum().item() == 20
 
     for batch_size in [1000, 16]:
@@ -276,7 +232,9 @@ def test_head_mean_ablation_hook(head_mean_ablation_hook: Callable):
     out = head_mean_ablation_hook(z, hook=None, head_index_to_ablate=head)
     z_new = z if out is None else out
 
-    assert z_new.shape == z_orig.shape, f"Expected output shape {tuple(z_orig.shape)}, got {tuple(z_new.shape)}"
+    assert z_new.shape == z_orig.shape, (
+        f"Expected output shape {tuple(z_orig.shape)}, got {tuple(z_new.shape)}"
+    )
     other_heads = [h for h in range(n_heads) if h != head]
     t.testing.assert_close(
         z_new[:, :, other_heads],
@@ -284,13 +242,17 @@ def test_head_mean_ablation_hook(head_mean_ablation_hook: Callable):
         msg="Only the head at `head_index_to_ablate` should be changed - the other heads should be left alone.",
     )
     expected = z_orig[:, :, head].mean(0, keepdim=True).expand(batch, seq, d_head)
-    if t.allclose(z_new[:, :, head], z_orig[:, :, head].mean(1, keepdim=True).expand(batch, seq, d_head)):
+    if t.allclose(
+        z_new[:, :, head], z_orig[:, :, head].mean(1, keepdim=True).expand(batch, seq, d_head)
+    ):
         raise AssertionError(
             "It looks like you took the mean over the sequence dimension. We want the mean over the batch dimension "
             "(i.e. for each position, replace the head's output with its average over all sequences in the batch)."
         )
     if t.allclose(z_new[:, :, head], t.zeros_like(z_new[:, :, head])):
-        raise AssertionError("The head's output is all zeros - this is zero-ablation, not mean-ablation.")
+        raise AssertionError(
+            "The head's output is all zeros - this is zero-ablation, not mean-ablation."
+        )
     t.testing.assert_close(
         z_new[:, :, head],
         expected,

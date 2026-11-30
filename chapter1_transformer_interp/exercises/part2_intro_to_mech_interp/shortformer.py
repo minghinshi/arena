@@ -74,23 +74,15 @@ class ShortformerConfig:
     d_vocab: int
 
     tokenizer_name: str = "EleutherAI/gpt-neox-20b"
-    attention_dir: Literal["causal", "bidirectional"] = "causal"
     attn_only: bool = True
     use_attn_result: bool = True
-    # Only "shortformer" is implemented; kept as a field so the material's config
-    # arguments can be passed through unchanged.
-    positional_embedding_type: str = "shortformer"
     default_prepend_bos: bool = True
     seed: int | None = None
-    # If None, picks cuda > mps > cpu. Stored as a string, like HookedTransformerConfig.
-    device: str | None = None
+    # If None, picks cuda > mps > cpu. Accepts a string or a torch.device; stored
+    # as a torch.device, so `t.zeros(..., device=cfg.device)` also works.
+    device: str | t.device | None = None
 
     def __post_init__(self):
-        assert self.positional_embedding_type == "shortformer", (
-            f"Only positional_embedding_type='shortformer' is implemented "
-            f"(got {self.positional_embedding_type!r})."
-        )
-        assert self.attention_dir == "causal", "Only causal attention is implemented."
         if self.device is None:
             self.device = (
                 "cuda"
@@ -99,6 +91,7 @@ class ShortformerConfig:
                 if t.backends.mps.is_available()
                 else "cpu"
             )
+        self.device = t.device(self.device)
 
 
 class Embed(nn.Module):
