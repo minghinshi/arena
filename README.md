@@ -10,6 +10,7 @@ Note: I have not participated ARENA in-person.
 
 Unlisted parts are **not started**.
 
-| Part                           | Progress        |
-| ------------------------------ | --------------- |
-| 1.1: Transformers from scratch | Up to section 3 |
+| Part                                              | Progress        |
+| ------------------------------------------------- | --------------- |
+| 1.1: Transformers from scratch                    | Up to section 3 |
+| 1.2: Introduction to mechanistic interpretability | Done            |
