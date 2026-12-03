@@ -16,14 +16,23 @@ dependencies = [
     "plotly",
     "sae-lens",
     "tabulate",
-    "torch[device-gfx1152]==2.14.0+rocm10.1.0",
-    "torchvision[device-gfx1152]==0.29.0a0+rocm10.1.0",
-    "torchaudio==2.11.0.3+rocm10.1.0",
     "trackio",
     "transformers",
     "transformer_lens",
     "eindex-callum @ git+https://github.com/ARENA-education/eindex.git",
     "sae-vis @ git+https://github.com/ARENA-education/sae_vis.git@v0.3.7+arena.2",
+]
+
+[project.optional-dependencies]
+rocm = [
+    "torch[device-gfx1152]==2.14.0+rocm10.1.0",
+    "torchvision[device-gfx1152]==0.29.0a0+rocm10.1.0",
+    "torchaudio==2.11.0.3+rocm10.1.0",
+]
+cu132 = [
+    "torch",
+    "torchvision",
+    "torchaudio",
 ]
 
 [tool.ruff]
@@ -47,11 +56,32 @@ packages = ["arena_lib"]
 [tool.setuptools.package-data]
 arena_lib = ["*.json"]
 
+[tool.uv]
+conflicts = [
+    [
+        { extra = "rocm" }, 
+        { extra = "cu132" },
+    ]
+]
+
 [[tool.uv.index]]
 name = "amd-rocm"
 url = "https://stable.repo.amd.com/rocm/whl-next/"
 
+[[tool.uv.index]]
+name = "pypi"
+url = "https://pypi.org/simple/"
+
 [tool.uv.sources]
-torch = { index = "amd-rocm" }
-torchvision = { index = "amd-rocm" }
-torchaudio = { index = "amd-rocm" }
+torch = [
+    { index = "amd-rocm", extra = "rocm" },
+    { index = "pypi", extra = "cu132" },
+]
+torchvision = [
+    { index = "amd-rocm", extra = "rocm" },
+    { index = "pypi", extra = "cu132" },
+]
+torchaudio = [
+    { index = "amd-rocm", extra = "rocm" },
+    { index = "pypi", extra = "cu132" },
+]
