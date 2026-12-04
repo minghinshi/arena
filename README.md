@@ -6,6 +6,13 @@ ARENA is divided into five chapters. Each chapter consists of many parts. My sol
 
 Note: I have not participated ARENA in-person.
 
+## Setup
+
+```bash
+curl https://raw.githubusercontent.com/minghinshi/arena/refs/heads/main/setup.sh | bash -s -- cu132
+```
+Replace `cu132` with `rocm` for my laptop.
+
 ## Progress
 
 Unlisted parts are **not started**.
