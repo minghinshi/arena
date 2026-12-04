@@ -24,11 +24,22 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# ROCm PyTorch dependencies.
 rocm = [
+    "amd-torch-device-gfx1152",
+    "amd-torch-device-gfx115x",
+    "amd-torchvision-device-gfx1152",
+    "rocm",
+    "rocm-bootstrap",
+    "rocm-sdk-core",
+    "rocm-sdk-device-gfx1152",
+    "rocm-sdk-libraries",
+    "triton",
     "torch[device-gfx1152]==2.14.0+rocm10.1.0",
     "torchvision[device-gfx1152]==0.29.0a0+rocm10.1.0",
     "torchaudio==2.11.0.3+rocm10.1.0",
 ]
+# CUDA 13.2 PyTorch dependencies.
 cu132 = [
     "torch",
     "torchvision",
@@ -67,21 +78,19 @@ conflicts = [
 [[tool.uv.index]]
 name = "amd-rocm"
 url = "https://stable.repo.amd.com/rocm/whl-next/"
-
-[[tool.uv.index]]
-name = "pypi"
-url = "https://pypi.org/simple/"
+explicit = true
 
 [tool.uv.sources]
-torch = [
-    { index = "amd-rocm", extra = "rocm" },
-    { index = "pypi", extra = "cu132" },
-]
-torchvision = [
-    { index = "amd-rocm", extra = "rocm" },
-    { index = "pypi", extra = "cu132" },
-]
-torchaudio = [
-    { index = "amd-rocm", extra = "rocm" },
-    { index = "pypi", extra = "cu132" },
-]
+# This sets the index of all ROCm PyTorch dependencies to the AMD repo.
+amd-torch-device-gfx1152 = { index = "amd-rocm", extra = "rocm" }
+amd-torch-device-gfx115x = { index = "amd-rocm", extra = "rocm" }
+amd-torchvision-device-gfx1152 = { index = "amd-rocm", extra = "rocm" }
+rocm = { index = "amd-rocm", extra = "rocm" }
+rocm-bootstrap = { index = "amd-rocm", extra = "rocm" }
+rocm-sdk-core = { index = "amd-rocm", extra = "rocm" }
+rocm-sdk-device-gfx1152 = { index = "amd-rocm", extra = "rocm" }
+rocm-sdk-libraries = { index = "amd-rocm", extra = "rocm" }
+triton = { index = "amd-rocm", extra = "rocm" }
+torch = { index = "amd-rocm", extra = "rocm" }
+torchvision = { index = "amd-rocm", extra = "rocm" }
+torchaudio = { index = "amd-rocm", extra = "rocm" }
