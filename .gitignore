@@ -13,9 +13,6 @@ secrets.toml
 id_rsa
 id_rsa.pub
 
-# IDE & Editor
-*.vscode
-
 # Models & Checkpoints
 models/
 *attn_only_2L_half.pth
