@@ -11,6 +11,7 @@ import random
 import re
 from dataclasses import dataclass
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from typing import Any, Literal, TypeAlias
 
@@ -23,7 +24,7 @@ import torch as t
 from datasets import load_dataset
 from huggingface_hub import hf_hub_download
 from IPython.display import HTML, IFrame, display
-from jaxtyping import Float, Int
+from jaxtyping import Float, Int, Real
 from rich import print as rprint
 from rich.table import Table
 from sae_lens import (
@@ -191,3 +192,374 @@ SAE reconstruction:
     top prediction = {gpt2.to_string(token_id_prediction_sae)!r}
     prob = {top_prob_sae.item():.2%}
 """)
+
+# %% Get the SAE activations
+_, cache = gpt2.run_with_cache_with_saes(prompt, saes=[gpt2_sae])
+
+for name, param in cache.items():
+    if "hook_sae" in name:
+        print(f"{name:<43}: {tuple(param.shape)}")
+
+# %% Check active latents of final token
+# Get top activations on final token
+_, cache = gpt2.run_with_cache_with_saes(
+    prompt,
+    saes=[gpt2_sae],
+    stop_at_layer=_get_hook_layer(gpt2_sae) + 1,
+)
+sae_acts_name = "blocks.7.hook_in.hook_sae_acts_post"
+sae_acts_post = cache[sae_acts_name][0, -1, :]
+
+# Plot line chart of latent activations
+px.line(
+    sae_acts_post.cpu().numpy(),
+    title=f"Latent activations at the final token position ({sae_acts_post.nonzero().numel()} alive)",
+    labels={"index": "Latent", "value": "Activation"},
+    width=1000,
+).update_layout(showlegend=False).show()
+
+# Print the top 3 latents, and inspect their dashboards
+for act, ind in zip(*sae_acts_post.topk(3)):
+    print(f"Latent {ind} had activation {act:.2f}")
+    display_dashboard(latent_idx=ind)
+
+# %% Run with error term added to model
+logits_no_saes, cache_no_saes = gpt2.run_with_cache(prompt)
+
+gpt2_sae.use_error_term = False
+logits_with_sae_recon, cache_with_sae_recon = gpt2.run_with_cache_with_saes(prompt, saes=[gpt2_sae])
+
+gpt2_sae.use_error_term = True
+logits_without_sae_recon, cache_without_sae_recon = gpt2.run_with_cache_with_saes(
+    prompt, saes=[gpt2_sae]
+)
+
+# Both SAE caches contain the hook values
+assert sae_acts_name in cache_with_sae_recon
+assert sae_acts_name in cache_without_sae_recon
+
+# But final output will be different, because we don't use SAE reconstructions when use_error_term
+t.testing.assert_close(logits_no_saes, logits_without_sae_recon)
+logit_diff_from_sae = (logits_no_saes - logits_with_sae_recon).abs().mean()
+print(f"Average logit diff from using SAE reconstruction: {logit_diff_from_sae:.4f}")
+
+# %% Load an activations store
+gpt2_act_store = ActivationsStore.from_sae(
+    model=gpt2,
+    sae=gpt2_sae,
+    dataset="NeelNanda/pile-10k",
+    streaming=True,
+    store_batch_size_prompts=16,
+    n_sequences_in_buffer=32,
+    device=str(device),
+)
+
+# Example of how you can use this:
+tokens = gpt2_act_store.get_batch_tokens()
+assert tokens.shape == (gpt2_act_store.store_batch_size_prompts, gpt2_act_store.context_size)
+
+
+# %% Exercise 1.2: Activation distribution
+def show_activation_histogram(
+    model: SAETransformerBridge,
+    sae: SAE,
+    act_store: ActivationsStore,
+    latent_idx: int,
+    total_batches: int = 200,
+):
+    """
+    Displays the activation histogram for a particular latent, computed across `total_batches`
+    batches from `act_store`.
+    """
+    batch_size = act_store.store_batch_size_prompts
+    context_len = act_store.context_size
+    latent_acts = t.zeros((total_batches, batch_size, context_len))
+
+    for i in tqdm(range(total_batches)):
+        tokens = act_store.get_batch_tokens()
+        _, cache = model.run_with_cache_with_saes(
+            tokens,
+            saes=[sae],
+            stop_at_layer=_get_hook_layer(sae) + 1,
+        )
+        latent_acts[i] = cache[sae_acts_name][..., latent_idx]
+
+    is_active = latent_acts != 0
+    density = t.sum(is_active) / t.numel(is_active)
+    positive_acts = latent_acts[is_active]
+
+    fig = px.histogram(
+        positive_acts,
+        title=f"ACTIVATIONS DENSITY {density:.3%}",
+        labels={"value": "Activation"},
+        color_discrete_sequence=["darkorange"],
+        nbins=50,
+    )
+    fig.update_layout(showlegend=False)
+    fig.show()
+
+
+show_activation_histogram(gpt2, gpt2_sae, gpt2_act_store, latent_idx=9)
+
+
+# %% Helper functions for exercise 1.3
+def get_k_largest_indices(
+    x: Float[Tensor, "batch seq"], k: int, buffer: int = 0
+) -> Int[Tensor, "k 2"]:
+    """
+    The indices of the top k elements in the input tensor, i.e. output[i, :] is the (batch, seqpos)
+    value of the i-th largest element in x.
+
+    Won't choose any elements within `buffer` from the start or end of their sequence.
+    """
+    if buffer > 0:
+        x = x[:, buffer:-buffer]
+    indices = x.flatten().topk(k=k).indices
+    rows = indices // x.size(1)
+    cols = indices % x.size(1) + buffer
+    return t.stack((rows, cols), dim=1)
+
+
+x = t.arange(40, device=device, dtype=t.float32).reshape((2, 20))
+x[0, 10] += 50  # 2nd highest value
+x[0, 11] += 100  # highest value
+x[1, 1] += 150  # not inside buffer (it's less than 3 from the start of the sequence)
+top_indices = get_k_largest_indices(x, k=2, buffer=3)
+assert top_indices.tolist() == [[0, 11], [0, 10]]
+
+
+def index_with_buffer(
+    x: Real[Tensor, "batch seq"], indices: Int[Tensor, "k 2"], buffer: int | None = None
+) -> Real[Tensor, " k *buffer_x2_plus1"]:
+    """
+    Indexes into `x` with `indices` (which should have come from the `get_k_largest_indices`
+    function), and takes a +-buffer range around each indexed element. If `indices` are less than
+    `buffer` away from the start of a sequence then we just take the first `2*buffer+1` elems (same
+    for at the end of a sequence).
+
+    If `buffer` is None, then we don't add any buffer and just return the elements at the given indices.
+    """
+    rows, cols = indices.unbind(dim=-1)
+    if buffer is not None:
+        rows = einops.repeat(rows, "k -> k buffer", buffer=buffer * 2 + 1)
+        cols[cols < buffer] = buffer
+        cols[cols > x.size(1) - buffer - 1] = x.size(1) - buffer - 1
+        cols = einops.repeat(cols, "k -> k buffer", buffer=buffer * 2 + 1) + t.arange(
+            -buffer, buffer + 1, device=cols.device
+        )
+    return x[rows, cols]
+
+
+x_top_values_with_context = index_with_buffer(x, top_indices, buffer=3)
+assert x_top_values_with_context[0].tolist() == [
+    8,
+    9,
+    10 + 50,
+    11 + 100,
+    12,
+    13,
+    14,
+]  # highest value in the middle
+assert x_top_values_with_context[1].tolist() == [
+    7,
+    8,
+    9,
+    10 + 50,
+    11 + 100,
+    12,
+    13,
+]  # 2nd highest value in the middle
+
+
+def display_top_seqs(data: list[tuple[float, list[str], int]]):
+    """
+    Given a list of (activation: float, str_toks: list[str], seq_pos: int), displays a table of
+    these sequences, with the relevant token highlighted.
+
+    We also turn newlines into "\\n", and remove unknown tokens � (usually weird quotation marks)
+    for readability.
+    """
+    table = Table("Act", "Sequence", title="Max Activating Examples", show_lines=True)
+    for act, str_toks, seq_pos in data:
+        formatted_seq = (
+            "".join(
+                [
+                    f"[b u green]{str_tok}[/]" if i == seq_pos else str_tok
+                    for i, str_tok in enumerate(str_toks)
+                ]
+            )
+            .replace("�", "")
+            .replace("\n", "↵")
+        )
+        table.add_row(f"{act:.3f}", repr(formatted_seq))
+    rprint(table)
+
+
+example_data = [
+    (0.5, [" one", " two", " three"], 0),
+    (1.5, [" one", " two", " three"], 1),
+    (2.5, [" one", " two", " three"], 2),
+]
+display_top_seqs(example_data)
+
+
+# %% Exercise 1.3: Max activating examples
+def fetch_max_activating_examples(
+    model: SAETransformerBridge,
+    sae: SAE,
+    act_store: ActivationsStore,
+    latent_idx: int,
+    total_batches: int = 100,
+    k: int = 10,
+    buffer: int = 10,
+) -> list[tuple[float, list[str], int]]:
+    """
+    Returns the max activating examples across a number of batches from the activations store.
+    """
+    batch_size = act_store.store_batch_size_prompts
+    context_len = act_store.context_size
+
+    tokens = t.zeros((total_batches, batch_size, context_len))
+    latent_acts = t.zeros((total_batches, batch_size, context_len))
+
+    for i in tqdm(range(total_batches)):
+        batch_tokens = act_store.get_batch_tokens()
+        _, cache = model.run_with_cache_with_saes(
+            batch_tokens,
+            saes=[sae],
+            stop_at_layer=_get_hook_layer(sae) + 1,
+        )
+        tokens[i] = batch_tokens
+        latent_acts[i] = cache[sae_acts_name][..., latent_idx]
+
+    tokens = einops.rearrange(tokens, "n bat seq -> (n bat) seq")
+    latent_acts = einops.rearrange(latent_acts, "n bat seq -> (n bat) seq")
+
+    top_indices = get_k_largest_indices(latent_acts, k, buffer)
+    top_tokens = index_with_buffer(tokens, top_indices, buffer)
+
+    activation = latent_acts[tuple(top_indices.T)].tolist()
+    str_toks = [model.to_str_tokens(seq) for seq in top_tokens]
+
+    return list(zip(activation, str_toks, [buffer] * k))
+
+
+# Fetch & display the results
+buffer = 10
+data = fetch_max_activating_examples(
+    gpt2,
+    gpt2_sae,
+    gpt2_act_store,
+    latent_idx=9,
+    buffer=buffer,
+    k=5,
+)
+display_top_seqs(data)
+
+# Test one of the results, to see if it matches the expected output
+first_seq_str_tokens = data[0][1]
+assert first_seq_str_tokens[buffer] == " new"
+
+# %% Issue: multiple firing tokens in one sentence
+data = fetch_max_activating_examples(
+    gpt2,
+    gpt2_sae,
+    gpt2_act_store,
+    latent_idx=16873,
+    total_batches=200,
+)
+display_top_seqs(data)
+
+
+# %% Fix overlap in get_k_largest_indices
+def get_k_largest_indices(
+    x: Float[Tensor, "batch seq"],
+    k: int,
+    buffer: int = 0,
+    no_overlap: bool = True,
+) -> Int[Tensor, "k 2"]:
+    """
+    Returns the tensor of (batch, seqpos) indices for each of the top k elements in the tensor x.
+
+    Args:
+        buffer:     We won't choose any elements within `buffer` from the start or end of their seq
+                    (this helps if we want more context around the chosen tokens).
+        no_overlap: If True, this ensures that no 2 top-activating tokens are in the same seq and
+                    within `buffer` of each other.
+    """
+    assert buffer * 2 < x.size(1), "Buffer is too large for the sequence length"
+    assert not no_overlap or k <= x.size(0), (
+        "Not enough sequences to have a different token in each sequence"
+    )
+
+    if buffer > 0:
+        x = x[:, buffer:-buffer]
+
+    indices = x.flatten().argsort(-1, descending=True)
+    rows = indices // x.size(1)
+    cols = indices % x.size(1) + buffer
+
+    if no_overlap:
+        unique_indices = t.empty((0, 2), device=x.device).long()
+        while len(unique_indices) < k:
+            unique_indices = t.cat(
+                (unique_indices, t.tensor([[rows[0], cols[0]]], device=x.device))
+            )
+            is_overlapping_mask = (rows == rows[0]) & ((cols - cols[0]).abs() <= buffer)
+            rows = rows[~is_overlapping_mask]
+            cols = cols[~is_overlapping_mask]
+        return unique_indices
+
+    return t.stack((rows, cols), dim=1)[:k]
+
+
+x = t.arange(40, device=device, dtype=t.float32).reshape((2, 20))
+x[0, 10] += 150  # highest value
+x[0, 11] += 100  # 2nd highest value, but won't be chosen because of overlap
+x[1, 10] += 50  # 3rd highest, will be chosen
+top_indices = get_k_largest_indices(x, k=2, buffer=3)
+assert top_indices.tolist() == [[0, 10], [1, 10]]
+
+data = fetch_max_activating_examples(
+    gpt2,
+    gpt2_sae,
+    gpt2_act_store,
+    latent_idx=16873,
+    total_batches=200,
+)
+display_top_seqs(data)
+
+
+# %% Exercise 1.4: Top logits
+def show_top_logits(
+    model: SAETransformerBridge,
+    sae: SAE,
+    latent_idx: int,
+    k: int = 10,
+) -> None:
+    """
+    Displays the top & bottom logits for a particular latent.
+    """
+    # Latent -> sae.W_dec -> model.W_U -> Logits
+    logits = sae.W_dec[latent_idx] @ model.W_U
+
+    top_logits, top_tokens = t.topk(logits, k)
+    top_str_tokens = model.to_str_tokens(top_tokens)
+    top_str_tokens = map(repr, top_str_tokens)
+
+    bottom_logits, bottom_tokens = t.topk(logits, k, largest=False)
+    bottom_str_tokens = model.to_str_tokens(bottom_tokens)
+    bottom_str_tokens = map(repr, bottom_str_tokens)
+
+    print(
+        tabulate(
+            zip(bottom_str_tokens, bottom_logits, top_str_tokens, top_logits),
+            headers=["Bottom tokens", "Value", "Top tokens", "Value"],
+            tablefmt="simple_outline",
+            floatfmt="+.3f",
+        )
+    )
+
+
+show_top_logits(gpt2, gpt2_sae, latent_idx=9)
+tests.test_show_top_logits(show_top_logits, gpt2, gpt2_sae)
