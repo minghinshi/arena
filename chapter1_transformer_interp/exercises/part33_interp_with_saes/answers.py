@@ -563,3 +563,203 @@ def show_top_logits(
 
 show_top_logits(gpt2, gpt2_sae, latent_idx=9)
 tests.test_show_top_logits(show_top_logits, gpt2, gpt2_sae)
+
+# %% Exercise 1.6: Investigate attention SAEs
+attn_saes = {
+    layer: SAE.from_pretrained(
+        "gpt2-small-hook-z-kk",
+        f"blocks.{layer}.hook_z",
+        device=str(device),
+    )
+    for layer in range(gpt2.cfg.n_layers)
+}
+
+layer = 9
+
+display_dashboard(
+    sae_release="gpt2-small-hook-z-kk",
+    sae_id=f"blocks.{layer}.hook_z",
+    latent_idx=2,  # or you can try `random.randint(0, attn_saes[layer].cfg.d_sae)`
+)
+
+
+# %% Helper functions for exercise 1.7
+@dataclass
+class AttnSeqDFA:
+    act: float
+    str_toks_dest: list[str]
+    str_toks_src: list[str]
+    dest_pos: int
+    src_pos: int
+
+
+def display_top_seqs_attn(data: list[AttnSeqDFA]):
+    """
+    Same as previous function, but we now have 2 str_tok lists and 2 sequence positions to
+    highlight, the first being for top activations (destination token) and the second for top DFA
+    (src token). We've given you a dataclass to help keep track of this.
+    """
+    table = Table(
+        "Top Act",
+        "Src token DFA (for top dest token)",
+        "Dest token",
+        title="Max Activating Examples",
+        show_lines=True,
+    )
+    for seq in data:
+        formatted_seqs = [
+            repr(
+                "".join(
+                    [
+                        f"[b u {color}]{str_tok}[/]" if i == seq_pos else str_tok
+                        for i, str_tok in enumerate(str_toks)
+                    ]
+                )
+                .replace("�", "")
+                .replace("\n", "↵")
+            )
+            for str_toks, seq_pos, color in [
+                (seq.str_toks_src, seq.src_pos, "dark_orange"),
+                (seq.str_toks_dest, seq.dest_pos, "green"),
+            ]
+        ]
+        table.add_row(f"{seq.act:.3f}", *formatted_seqs)
+    rprint(table)
+
+
+str_toks = [" one", " two", " three", " four"]
+example_data = [
+    AttnSeqDFA(
+        act=0.5,
+        str_toks_dest=str_toks[1:],
+        str_toks_src=str_toks[:-1],
+        dest_pos=0,
+        src_pos=0,
+    ),
+    AttnSeqDFA(
+        act=1.5,
+        str_toks_dest=str_toks[1:],
+        str_toks_src=str_toks[:-1],
+        dest_pos=1,
+        src_pos=1,
+    ),
+    AttnSeqDFA(
+        act=2.5,
+        str_toks_dest=str_toks[1:],
+        str_toks_src=str_toks[:-1],
+        dest_pos=2,
+        src_pos=0,
+    ),
+]
+display_top_seqs_attn(example_data)
+
+
+# %% Exercise 1.7: Direct feature attribution (DFA)
+def fetch_max_activating_examples_attn(
+    model: SAETransformerBridge,
+    sae: SAE,
+    act_store: ActivationsStore,
+    latent_idx: int,
+    total_batches: int = 250,
+    k: int = 10,
+    buffer: int = 10,
+) -> list[AttnSeqDFA]:
+    """
+    Returns the max activating examples across a number of batches from the activations store.
+    """
+    batch_size = act_store.store_batch_size_prompts
+    context_size = act_store.context_size
+
+    latent_name = f"blocks.{_get_hook_layer(sae)}.attn.o.hook_in.hook_sae_acts_pre"
+
+    # Tensor for storing tokens and latent activations
+    seqs = t.zeros((total_batches, batch_size, context_size), device=device, dtype=t.long)
+    latents = t.zeros((total_batches, batch_size, context_size), device=device)
+
+    # Run batches through the model (with the SAE)
+    for i in tqdm(range(total_batches)):
+        batch_tokens = act_store.get_batch_tokens()
+        _, cache = model.run_with_cache_with_saes(
+            batch_tokens,
+            saes=[sae],
+            stop_at_layer=_get_hook_layer(sae) + 1,
+        )
+        seqs[i] = batch_tokens
+        latents[i] = cache[latent_name][..., latent_idx]
+
+    # Get the tokens with the largest activations
+    latents = einops.rearrange(latents, "n bat seq -> (n bat) seq")
+    top_dest_idx = get_k_largest_indices(latents, k, buffer)
+
+    # Get the sequences with the largest activations
+    seqs = einops.rearrange(seqs, "n bat seq -> (n bat) seq")
+    top_seqs = seqs[top_dest_idx[:, 0]]
+
+    # Re-run the model on the top sequences
+    _, cache = model.run_with_cache_with_saes(
+        top_seqs,
+        saes=[sae],
+        stop_at_layer=_get_hook_layer(sae) + 1,
+    )
+    assert isinstance(cache, ActivationCache)
+
+    # Shape: batch, seq, n_heads, d_head
+    v = cache["v", _get_hook_layer(sae)]
+
+    # Shape: batch, n_heads, seq_q, seq_k
+    pattern = cache["pattern", _get_hook_layer(sae)]
+
+    # Shape: batch, n_heads, seq_k
+    arange = t.arange(k, device=device, dtype=t.long)
+    pattern = pattern[arange, :, top_dest_idx[:, 1]]
+
+    # Get values contributed by each token
+    v_weighted = einops.einsum(
+        v,
+        pattern,
+        "batch seq n_heads d_head, batch n_heads seq -> batch seq n_heads d_head",
+    )
+
+    # Concatenate the heads
+    v_weighted = einops.rearrange(
+        v_weighted,
+        "batch seq n_heads d_head -> batch seq (n_heads d_head)",
+    )
+
+    # Compute contribution of each token towards latent
+    latent_axis = sae.W_enc[:, latent_idx]
+    dfa = einops.einsum(
+        v_weighted,
+        latent_axis,
+        "batch seq dim, dim -> batch seq",
+    )
+
+    # Get token with largest DFA in each sequence
+    src_idx = t.argmax(dfa, dim=-1)
+    src_idx = t.stack((arange, src_idx), dim=1)
+
+    # Assemble the information to display
+    act = latents[tuple(top_dest_idx.T)]
+    str_toks_dest = index_with_buffer(seqs, top_dest_idx, buffer)
+    str_toks_src = index_with_buffer(top_seqs, src_idx, buffer)
+
+    output: list[AttnSeqDFA] = []
+    for i in range(k):
+        output.append(
+            AttnSeqDFA(
+                act=act[i].item(),
+                str_toks_dest=model.to_str_tokens(str_toks_dest[i]),
+                str_toks_src=model.to_str_tokens(str_toks_src[i]),
+                dest_pos=buffer,
+                src_pos=min(buffer, src_idx[i, 1].item()),
+            )
+        )
+
+    return output
+
+
+# Test your function: compare it to dashboard above
+# (max DFA should come from source tokens like " guns", " firearms")
+layer = 9
+data = fetch_max_activating_examples_attn(gpt2, attn_saes[layer], gpt2_act_store, latent_idx=2)
+display_top_seqs_attn(data)
