@@ -9,12 +9,8 @@ Note: I have not participated ARENA in-person.
 ## Setup
 
 ```bash
-curl https://raw.githubusercontent.com/minghinshi/arena/refs/heads/main/setup.sh | bash -s -- cu132
+curl https://raw.githubusercontent.com/minghinshi/arena/refs/heads/main/setup.sh | bash
 ```
-
-This will clone the repository into `~/arena/`.
-
-PyTorch for CUDA 13.2 is used by default. To use ROCm 10.1 (my laptop), replace `cu132` with `rocm` in the command.
 
 ## Progress
 
