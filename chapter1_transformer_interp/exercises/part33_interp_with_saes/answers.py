@@ -763,3 +763,110 @@ def fetch_max_activating_examples_attn(
 layer = 9
 data = fetch_max_activating_examples_attn(gpt2, attn_saes[layer], gpt2_act_store, latent_idx=2)
 display_top_seqs_attn(data)
+
+# %% Indirect object identification (IOI)
+names = [" John", " Mary"]
+name_tokens = [gpt2.to_single_token(name) for name in names]
+
+prompt_template = "When{A} and{B} went to the shops,{S} gave the bag to"
+prompts = [
+    prompt_template.format(A=names[i], B=names[1 - i], S=names[j])
+    for i, j in itertools.product(range(2), range(2))
+]
+correct_answers = names[::-1] * 2
+incorrect_answers = names * 2
+correct_toks = gpt2.to_tokens(correct_answers, prepend_bos=False)[:, 0].tolist()
+incorrect_toks = gpt2.to_tokens(incorrect_answers, prepend_bos=False)[:, 0].tolist()
+
+
+def logits_to_ave_logit_diff(
+    logits: Float[Tensor, "batch seq d_vocab"],
+    correct_toks: list[int] = correct_toks,
+    incorrect_toks: list[int] = incorrect_toks,
+    reduction: Literal["mean", "sum"] | None = "mean",
+    keep_as_tensor: bool = False,
+) -> list[float] | float | Float[Tensor, "*batch"]:
+    """
+    Returns the avg logit diff on a set of prompts, with fixed s2 pos and stuff.
+    """
+    correct_logits = logits[range(len(logits)), -1, correct_toks]
+    incorrect_logits = logits[range(len(logits)), -1, incorrect_toks]
+    logit_diff = correct_logits - incorrect_logits
+    if reduction is not None:
+        logit_diff = logit_diff.mean() if reduction == "mean" else logit_diff.sum()
+    return logit_diff if keep_as_tensor else logit_diff.tolist()
+
+
+# Testing a single prompt (where correct answer is John), verifying model gets it right
+test_prompt(prompts[1], names, gpt2)
+
+# Testing logits over all 4 prompts, verifying the model always has a high logit diff
+logits = gpt2(prompts, return_type="logits")
+logit_diffs = logits_to_ave_logit_diff(logits, reduction=None)
+print(
+    tabulate(
+        zip(prompts, correct_answers, logit_diffs),
+        headers=["Prompt", "Answer", "Logit Diff"],
+        tablefmt="simple_outline",
+        numalign="left",
+        floatfmt="+.3f",
+    )
+)
+
+# %% Exercise 1.8: IOI after substituting activations with SAE
+assert isinstance(logit_diffs, list)
+baseline_diff = sum(logit_diffs) / len(logit_diffs)
+
+logit_diffs_by_layer: list[float] = []
+
+for layer in range(gpt2.cfg.n_layers):
+    with gpt2.saes([attn_saes[layer]]):
+        logits = gpt2(prompts, return_type="logits")
+        logit_diff = logits_to_ave_logit_diff(logits)
+        assert isinstance(logit_diff, float)
+        logit_diffs_by_layer.append(logit_diff)
+
+# TODO: SAE in L0 makes GPT-2 unable to perform IOI (logit diff roughly 0),
+# but the official solution says otherwise. Why?
+print(
+    tabulate(
+        zip(
+            ["Clean"] + [f"SAE in L{i:02d}" for i in range(gpt2.cfg.n_layers)],
+            [baseline_diff] + logit_diffs_by_layer,
+            [1] + [x / baseline_diff for x in logit_diffs_by_layer],
+        ),
+        headers=["Ablation", "Logit diff", r"% of clean"],
+        tablefmt="simple_outline",
+        floatfmt=["", "+.3f", ".1%"],
+    )
+)
+
+# %% Exercise 1.9: Features of name movers with max activations
+_, cache = gpt2.run_with_cache_with_saes(
+    prompts,
+    saes=[attn_saes[9]],
+    stop_at_layer=10,
+)
+
+latents = cache["blocks.9.attn.o.hook_in.hook_sae_acts_post"]
+latents = latents[:, -1]
+latents = t.mean(latents, dim=0)
+n_alive_latents = t.nonzero(latents).numel()
+
+fig = px.line(
+    latents.cpu().numpy(),
+    title=f"Activations at the final token position ({n_alive_latents} alive)",
+    labels={"index": "Latent", "value": "Activation"},
+)
+fig.update_layout(showlegend=False)
+fig.show()
+
+_, top_latent_idx = t.topk(latents, 3)
+top_latent_idx = top_latent_idx.tolist()
+
+for idx in top_latent_idx:
+    display_dashboard(
+        sae_release="gpt2-small-hook-z-kk",
+        sae_id="blocks.9.hook_z",
+        latent_idx=idx,
+    )
