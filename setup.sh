@@ -26,6 +26,9 @@ read_tty() {
     printf '%s' "$prompt" > /dev/tty
     IFS= read ${flags:+-$flags} -r REPLY < /dev/tty || return 0  # EOF/Ctrl-D -> empty
     if [[ -n "$flags" ]]; then printf '\n' > /dev/tty; fi
+    # Trim surrounding whitespace (e.g. tokens pasted with a trailing space)
+    REPLY="${REPLY#"${REPLY%%[![:space:]]*}"}"
+    REPLY="${REPLY%"${REPLY##*[![:space:]]}"}"
 }
 
 # Write HF token to .env.
