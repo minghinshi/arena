@@ -841,7 +841,7 @@ print(
     )
 )
 
-# %% Exercise 1.9: Features of name movers with max activations
+# %% Exercise 1.9: Max latent activation
 _, cache = gpt2.run_with_cache_with_saes(
     prompts,
     saes=[attn_saes[9]],
@@ -868,5 +868,144 @@ for idx in top_latent_idx:
     display_dashboard(
         sae_release="gpt2-small-hook-z-kk",
         sae_id="blocks.9.hook_z",
+        latent_idx=idx,
+    )
+
+# %% Exercise 1.10: Find name mover heads
+latent_axes = attn_saes[9].W_dec[top_latent_idx]
+
+latent_axes = einops.rearrange(
+    latent_axes,
+    "n_latents (n_heads d_head) -> n_latents n_heads d_head",
+    n_heads=gpt2.cfg.n_heads,
+)
+
+norms_by_head: Tensor = t.linalg.vector_norm(latent_axes, dim=-1)
+proportion_by_head = norms_by_head / t.sum(norms_by_head, dim=-1, keepdim=True)
+
+table = Table("Head", *[f"Latent {idx}" for idx in top_latent_idx])
+
+for idx in range(gpt2.cfg.n_heads):
+    table.add_row(f"9.{idx}", *[f"{p:.2%}" for p in proportion_by_head[:, idx].tolist()])
+
+rprint(table)
+
+# %% Exercise 1.11: Latent DLA
+_, cache = gpt2.run_with_cache_with_saes(
+    prompts,
+    saes=[attn_saes[9]],
+    stop_at_layer=10,
+)
+
+latents = cache["blocks.9.attn.o.hook_in.hook_sae_acts_post"]
+latents = latents[:, -1]
+
+# Flatten layer 9's W_O
+W_O = einops.rearrange(gpt2.W_O[9], "n_heads d_head d_model -> (n_heads d_head) d_model")
+
+# Calculate how these latents change the correct tokens' logits
+# Shape: (d_sae, batch)
+correct_logits = attn_saes[9].W_dec @ W_O @ gpt2.W_U[:, correct_toks]
+
+# Then scale by the actual latent activation
+correct_logits = correct_logits * latents.T
+
+# Same goes for incorrect logits
+incorrect_logits = attn_saes[9].W_dec @ W_O @ gpt2.W_U[:, incorrect_toks]
+incorrect_logits = incorrect_logits * latents.T
+
+# Now we can obtain the DLA
+dla = correct_logits - incorrect_logits
+dla = t.mean(dla, dim=-1)
+
+fig = px.line(
+    dla.cpu().numpy(),
+    title="Latent DLA (in IO - S direction) at the final token position",
+    labels={"index": "Latent", "value": "Activation"},
+)
+fig.update_layout(showlegend=False)
+fig.show()
+
+_, top_dla_idx = t.topk(dla, 3)
+top_dla_idx = top_dla_idx.tolist()
+
+for idx in top_dla_idx:
+    display_dashboard(
+        sae_release="gpt2-small-hook-z-kk",
+        sae_id="blocks.9.hook_z",
+        latent_idx=idx,
+    )
+
+# %% Exercise 1.13: Latent ablation
+layer = 3
+s2_pos = 10
+assert gpt2.to_str_tokens(prompts[0])[s2_pos] == " John"
+
+
+def ablate_sae_latent(
+    sae_acts: Tensor,
+    hook: HookPoint,
+    latent_idx: int | None = None,
+    seq_pos: int | None = None,
+) -> Tensor:
+    """
+    Ablate a particular latent at a particular sequence position. If either argument is None, we
+    ablate at all latents / sequence positions respectively.
+    """
+    sae_acts[:, seq_pos, latent_idx] = 0
+    return sae_acts
+
+
+# Most latents are already zero, and nothing happens when they are ablated
+# We check which latents are nonzero and ablate only those
+logits, cache = gpt2.run_with_cache_with_saes(
+    prompts,
+    saes=[attn_saes[layer]],
+)
+
+hook_name = f"blocks.{layer}.attn.o.hook_in.hook_sae_acts_post"
+latents = cache[hook_name][:, s2_pos]
+is_alive = t.any(latents != 0, dim=0)
+
+alive_latent_ids = t.nonzero(is_alive)
+n_alive_latents = t.numel(alive_latent_ids)
+
+d_sae = attn_saes[layer].cfg.d_sae
+ablation_effects = t.zeros(d_sae, device=device)
+
+baseline_diff = logits_to_ave_logit_diff(logits)
+assert isinstance(baseline_diff, float)
+
+for i in alive_latent_ids.tolist():
+    hook_function = partial(ablate_sae_latent, latent_idx=i, seq_pos=s2_pos)
+
+    logits: Tensor = gpt2.run_with_hooks_with_saes(
+        prompts,
+        saes=[attn_saes[layer]],
+        fwd_hooks=[(hook_name, hook_function)],
+    )
+
+    logit_diff = logits_to_ave_logit_diff(logits)
+    assert isinstance(logit_diff, float)
+
+    # Note: We expect the logit difference to drop after ablation
+    # So it's baseline_diff - logit_diff, not the other way around
+    ablation_effects[i] = baseline_diff - logit_diff
+
+fig = px.line(
+    ablation_effects.cpu().numpy(),
+    title=f"Causal effects of latent ablation on logit diff ({n_alive_latents} alive)",
+    labels={"index": "Latent", "value": "Causal effect on logit diff"},
+)
+fig.update_layout(showlegend=False)
+fig.show()
+
+_, top_latent_ids = t.topk(ablation_effects, 3)
+top_latent_ids = top_latent_ids.tolist()
+
+for idx in top_latent_ids:
+    display_dashboard(
+        sae_release="gpt2-small-hook-z-kk",
+        sae_id=f"blocks.{layer}.hook_z",
         latent_idx=idx,
     )
